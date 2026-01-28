@@ -5,6 +5,10 @@ import time
 import cv2 as cv
 
 UPDATE_RATE = 30.0  # in Hz
+SCREEN_FLASH_PERIOD = 0.1  # s
+BORDER_THICKNESS = 0.01  # proportional to frame size
+LOGO_SIZE_RATIO = 0.2  # logo height as a proportion of frame height
+LOGO_BLEND_ALPHA = 0.3  # blending factor for logo overlay
 
 
 def do_nothing(x):
@@ -13,6 +17,8 @@ def do_nothing(x):
 
 class PhotoBooth:
     def __init__(self):
+        # Internal state tracking
+        self.flash_frames_remain = 0
         self.taking_video = False
 
         # Create an output directory if it doesn't exist
@@ -51,7 +57,7 @@ class PhotoBooth:
             print("Can't receive frame. Exiting ...")
             exit()
 
-        # Calculate timestamp values
+        # Calculate positional values
         self.font_scale = frame.shape[1] / 1280  # Scale based on frame width
         timestamp = time.strftime("%Y/%m/%d %H:%M")
         self.text_size = cv.getTextSize(
@@ -59,9 +65,46 @@ class PhotoBooth:
         )[0]
         self.text_x = frame.shape[1] - self.text_size[0] - 10
         self.text_y = frame.shape[0] - 10
+        self.border_thickness = int(
+            BORDER_THICKNESS * min(frame.shape[0], frame.shape[1])
+        )
 
         # Add zoom trackbar
         cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
+
+        # Load the OpenCV logo
+        self.logo = None
+        logo_path = os.path.join(curr_dir, "opencv_logo.png")
+        logo = cv.imread(logo_path)
+        if logo is None:
+            print("OpenCV logo not found. Skipping logo overlay.")
+            return
+        self.logo = logo
+
+        # Resize logo based on frame size
+        self.logo_height = int(LOGO_SIZE_RATIO * frame.shape[0])
+        logo_aspect_ratio = self.logo.shape[1] / self.logo.shape[0]
+        self.logo_width = int(self.logo_height * logo_aspect_ratio)
+        self.logo_overlay = cv.resize(self.logo, (self.logo_width, self.logo_height))
+
+    def apply_logo(self, frame):
+        if self.logo is None:
+            return
+
+        # Define the region of interest (ROI) in the frame
+        roi = frame[10 : 10 + self.logo_height, 10 : 10 + self.logo_width]
+
+        # Blend the logo with the ROI
+        blended = cv.addWeighted(
+            roi,
+            1 - LOGO_BLEND_ALPHA,
+            self.logo_overlay,
+            LOGO_BLEND_ALPHA,
+            0,
+        )
+
+        # Place the blended image back into the frame
+        frame[10 : 10 + self.logo_height, 10 : 10 + self.logo_width] = blended
 
     def save_image(self, frame):
         self.existing_images += 1
@@ -69,6 +112,9 @@ class PhotoBooth:
             os.path.join(self.output_dir, f"img_{self.existing_images}.jpg"), frame
         )
         print(f"Image captured and saved as 'img_{self.existing_images}.jpg'")
+
+        # Trigger screen flash
+        self.flash_frames_remain = int(SCREEN_FLASH_PERIOD * UPDATE_RATE)
 
     def start_taking_video(self, frame):
         # Create a VideoWriter object using the current frame size
@@ -134,18 +180,30 @@ class PhotoBooth:
             cv.LINE_AA,
         )
 
-        # Check if window was closed
-        try:
-            if cv.getWindowProperty("PhotoBooth", cv.WND_PROP_VISIBLE) < 1:
-                self.manual_cleanup()
-                return False
-        except cv.error:
-            # Window was destroyed
-            self.manual_cleanup()
-            return False
+        # Copy the bottom right corner to the top right corner
+        # Add padding to ensure that the full text is captured
+        text_padding = 10
+        frame[
+            0 : self.text_size[1] + 2 * text_padding,
+            -self.text_size[0] - 10 - 2 * text_padding : -10,
+        ] = frame[
+            self.text_y - self.text_size[1] - text_padding : self.text_y + text_padding,
+            self.text_x - text_padding : self.text_x + self.text_size[0] + text_padding,
+        ]
 
-        # Display the resulting frame
-        cv.imshow("PhotoBooth", frame)
+        # Add a red border
+        frame = cv.copyMakeBorder(
+            frame,
+            self.border_thickness,
+            self.border_thickness,
+            self.border_thickness,
+            self.border_thickness,
+            cv.BORDER_CONSTANT,
+            value=[0, 0, 255],
+        )
+
+        # Add the OpenCV logo to the top-left corner
+        self.apply_logo(frame)
 
         # Process key inputs
         key = cv.waitKey(1)
@@ -164,6 +222,24 @@ class PhotoBooth:
 
         if self.taking_video:
             self.add_frame_to_video(frame)
+
+        # Add the screen flash if there are frames
+        if self.flash_frames_remain > 0:
+            frame[:] = 255  # Set frame to white
+            self.flash_frames_remain -= 1
+
+        # Check if window was closed
+        try:
+            if cv.getWindowProperty("PhotoBooth", cv.WND_PROP_VISIBLE) < 1:
+                self.manual_cleanup()
+                return False
+        except cv.error:
+            # Window was destroyed
+            self.manual_cleanup()
+            return False
+
+        # Display the resulting frame
+        cv.imshow("PhotoBooth", frame)
 
         # Throttle the loop
         elapsed_time = time.time() - start_time
