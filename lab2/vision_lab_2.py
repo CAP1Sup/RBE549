@@ -3,6 +3,7 @@ import os
 import time
 
 import cv2 as cv
+import numpy as np
 
 UPDATE_RATE = 30.0  # in Hz
 SCREEN_FLASH_PERIOD = 0.1  # s
@@ -20,6 +21,11 @@ class PhotoBooth:
         # Internal state tracking
         self.flash_frames_remain = 0
         self.taking_video = False
+        self.extracting_pink = False
+        self.rotating_image = False
+        self.thresholding_image = False
+        self.blurring_image = False
+        self.sharpening_image = False
 
         # Create an output directory if it doesn't exist
         curr_dir = os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +77,7 @@ class PhotoBooth:
 
         # Add zoom trackbar
         cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
+        cv.setTrackbarMin("Zoom", "PhotoBooth", 1)
 
         # Load the OpenCV logo
         self.logo = None
@@ -86,6 +93,47 @@ class PhotoBooth:
         logo_aspect_ratio = self.logo.shape[1] / self.logo.shape[0]
         self.logo_width = int(self.logo_height * logo_aspect_ratio)
         self.logo_overlay = cv.resize(self.logo, (self.logo_width, self.logo_height))
+
+    def apply_zoom(self, frame):
+        zoom_level = (cv.getTrackbarPos("Zoom", "PhotoBooth") + 9) / 10.0
+        if zoom_level > 1:
+            # Calculate cropping sizes
+            center_x, center_y = frame.shape[1] // 2, frame.shape[0] // 2
+            new_width = int(frame.shape[1] / zoom_level)
+            new_height = int(frame.shape[0] / zoom_level)
+            old_size = (frame.shape[1], frame.shape[0])
+
+            # Crop and resize the frame
+            x1 = max(0, center_x - new_width // 2)
+            y1 = max(0, center_y - new_height // 2)
+            x2 = min(frame.shape[1], center_x + new_width // 2)
+            y2 = min(frame.shape[0], center_y + new_height // 2)
+            crop = frame[y1:y2, x1:x2]
+            frame[:] = cv.resize(crop, old_size)
+
+    def apply_timestamp(self, frame):
+        timestamp = time.strftime("%Y/%m/%d %H:%M")
+        cv.putText(
+            frame,
+            timestamp,
+            (self.text_x, self.text_y),
+            cv.FONT_HERSHEY_SIMPLEX,
+            self.font_scale,
+            (255, 255, 255),
+            1,
+            cv.LINE_AA,
+        )
+
+    def copy_corner(self, frame):
+        # Add padding to ensure that the full text is captured
+        text_padding = 10
+        frame[
+            0 : self.text_size[1] + 2 * text_padding,
+            -self.text_size[0] - 10 - 2 * text_padding : -10,
+        ] = frame[
+            self.text_y - self.text_size[1] - text_padding : self.text_y + text_padding,
+            self.text_x - text_padding : self.text_x + self.text_size[0] + text_padding,
+        ]
 
     def apply_logo(self, frame):
         if self.logo is None:
@@ -105,6 +153,46 @@ class PhotoBooth:
 
         # Place the blended image back into the frame
         frame[10 : 10 + self.logo_height, 10 : 10 + self.logo_width] = blended
+
+    def extract_pink(self, frame):
+        if not self.extracting_pink:
+            return
+
+        hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+        lower_pink = (140, 100, 100)
+        upper_pink = (170, 255, 255)
+        mask = cv.inRange(hsv, lower_pink, upper_pink)
+        frame[:] = cv.bitwise_and(frame, frame, mask=mask)
+
+    def rotate_image(self, frame):
+        if not self.rotating_image:
+            return
+
+        center = (frame.shape[1] // 2, frame.shape[0] // 2)
+        M = cv.getRotationMatrix2D(center, 10, 1.0)
+        frame[:] = cv.warpAffine(frame, M, (frame.shape[1], frame.shape[0]))
+
+    def threshold_image(self, frame):
+        if not self.thresholding_image:
+            return
+
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        _, thresh = cv.threshold(gray, 128, 255, cv.THRESH_BINARY)
+        frame[:] = cv.cvtColor(thresh, cv.COLOR_GRAY2BGR)
+
+    def blur_image(self, frame):
+        if not self.blurring_image:
+            return
+
+        blur_value = cv.getTrackbarPos("Blur", "PhotoBooth")
+        frame[:] = cv.GaussianBlur(frame, (0, 0), blur_value)
+
+    def sharpen_image(self, frame):
+        if not self.sharpening_image:
+            return
+
+        kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
+        frame[:] = cv.filter2D(frame, -1, kernel)
 
     def save_image(self, frame):
         self.existing_images += 1
@@ -151,45 +239,13 @@ class PhotoBooth:
             return False
 
         # Apply zoom based on trackbar position
-        zoom_level = (cv.getTrackbarPos("Zoom", "PhotoBooth") + 9) / 10.0
-        if zoom_level > 1:
-            # Calculate cropping sizes
-            center_x, center_y = frame.shape[1] // 2, frame.shape[0] // 2
-            new_width = int(frame.shape[1] / zoom_level)
-            new_height = int(frame.shape[0] / zoom_level)
-            old_size = (frame.shape[1], frame.shape[0])
-
-            # Crop and resize the frame
-            x1 = max(0, center_x - new_width // 2)
-            y1 = max(0, center_y - new_height // 2)
-            x2 = min(frame.shape[1], center_x + new_width // 2)
-            y2 = min(frame.shape[0], center_y + new_height // 2)
-            frame = frame[y1:y2, x1:x2]
-            frame = cv.resize(frame, old_size)
+        self.apply_zoom(frame)
 
         # Add a date and time stamp in the bottom right corner
-        timestamp = time.strftime("%Y/%m/%d %H:%M")
-        cv.putText(
-            frame,
-            timestamp,
-            (self.text_x, self.text_y),
-            cv.FONT_HERSHEY_SIMPLEX,
-            self.font_scale,
-            (255, 255, 255),
-            1,
-            cv.LINE_AA,
-        )
+        self.apply_timestamp(frame)
 
         # Copy the bottom right corner to the top right corner
-        # Add padding to ensure that the full text is captured
-        text_padding = 10
-        frame[
-            0 : self.text_size[1] + 2 * text_padding,
-            -self.text_size[0] - 10 - 2 * text_padding : -10,
-        ] = frame[
-            self.text_y - self.text_size[1] - text_padding : self.text_y + text_padding,
-            self.text_x - text_padding : self.text_x + self.text_size[0] + text_padding,
-        ]
+        self.copy_corner(frame)
 
         # Add a red border
         frame = cv.copyMakeBorder(
@@ -205,6 +261,13 @@ class PhotoBooth:
         # Add the OpenCV logo to the top-left corner
         self.apply_logo(frame)
 
+        # Apply image processing effects
+        self.extract_pink(frame)
+        self.rotate_image(frame)
+        self.threshold_image(frame)
+        self.blur_image(frame)
+        self.sharpen_image(frame)
+
         # Process key inputs
         key = cv.waitKey(1)
         if key == ord("c"):
@@ -219,6 +282,29 @@ class PhotoBooth:
             # Exit the loop
             self.manual_cleanup()
             return False
+        elif key == ord("e"):
+            self.extracting_pink = not self.extracting_pink
+        elif key == ord("r"):
+            self.rotating_image = not self.rotating_image
+        elif key == ord("t"):
+            self.thresholding_image = not self.thresholding_image
+        elif key == ord("b"):
+            self.blurring_image = not self.blurring_image
+            if self.blurring_image:
+                cv.createTrackbar("Blur", "PhotoBooth", 5, 30, do_nothing)
+                cv.setTrackbarMin("Blur", "PhotoBooth", 5)
+            else:
+                # Save the current zoom value
+                zoom = cv.getTrackbarPos("Zoom", "PhotoBooth")
+
+                # Delete the window and re-create the zoom trackbar
+                cv.destroyWindow("PhotoBooth")
+                cv.namedWindow("PhotoBooth")
+                cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
+                cv.setTrackbarPos("Zoom", "PhotoBooth", zoom)
+
+        elif key == ord("s"):
+            self.sharpening_image = not self.sharpening_image
 
         if self.taking_video:
             self.add_frame_to_video(frame)
