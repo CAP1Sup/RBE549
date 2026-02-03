@@ -26,6 +26,10 @@ class PhotoBooth:
         self.thresholding_image = False
         self.blurring_image = False
         self.sharpening_image = False
+        self.last_key = -1
+        self.sobel_x = False
+        self.sobel_y = False
+        self.canny = False
 
         # Create an output directory if it doesn't exist
         curr_dir = os.path.dirname(os.path.abspath(__file__))
@@ -48,7 +52,7 @@ class PhotoBooth:
             ]
         )
 
-        cv.namedWindow("PhotoBooth")
+        self.generate_window(first_init=True)
         self.cap = cv.VideoCapture(0)
         if not self.cap.isOpened():
             print("Unable to open camera")
@@ -75,10 +79,6 @@ class PhotoBooth:
             BORDER_THICKNESS * min(frame.shape[0], frame.shape[1])
         )
 
-        # Add zoom trackbar
-        cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
-        cv.setTrackbarMin("Zoom", "PhotoBooth", 1)
-
         # Load the OpenCV logo
         self.logo = None
         logo_path = os.path.join(curr_dir, "opencv_logo.png")
@@ -93,6 +93,41 @@ class PhotoBooth:
         logo_aspect_ratio = self.logo.shape[1] / self.logo.shape[0]
         self.logo_width = int(self.logo_height * logo_aspect_ratio)
         self.logo_overlay = cv.resize(self.logo, (self.logo_width, self.logo_height))
+
+    def generate_window(self, first_init=False):
+        if not first_init:
+            # Save the current zoom value
+            zoom = cv.getTrackbarPos("Zoom", "PhotoBooth")
+
+            # Delete the old window
+            cv.destroyWindow("PhotoBooth")
+
+        # Create a new window and trackbar
+        cv.namedWindow("PhotoBooth")
+        cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
+        cv.setTrackbarMin("Zoom", "PhotoBooth", 1)
+
+        if not first_init:
+            # Restore the zoom value
+            cv.setTrackbarPos("Zoom", "PhotoBooth", zoom)
+
+        if self.blurring_image:
+            cv.createTrackbar("Blur", "PhotoBooth", 5, 30, do_nothing)
+            cv.setTrackbarMin("Blur", "PhotoBooth", 5)
+
+        if self.sobel_x:
+            cv.createTrackbar("Sobel X kernel size", "PhotoBooth", 1, 5, do_nothing)
+            cv.setTrackbarMin("Sobel X kernel size", "PhotoBooth", 1)
+
+        if self.sobel_y:
+            cv.createTrackbar("Sobel Y kernel size", "PhotoBooth", 1, 5, do_nothing)
+            cv.setTrackbarMin("Sobel Y kernel size", "PhotoBooth", 1)
+
+        if self.canny:
+            cv.createTrackbar("Canny Threshold 1", "PhotoBooth", 1, 5000, do_nothing)
+            cv.setTrackbarMin("Canny Threshold 1", "PhotoBooth", 1)
+            cv.createTrackbar("Canny Threshold 2", "PhotoBooth", 1, 5000, do_nothing)
+            cv.setTrackbarMin("Canny Threshold 2", "PhotoBooth", 1)
 
     def apply_zoom(self, frame):
         zoom_level = (cv.getTrackbarPos("Zoom", "PhotoBooth") + 9) / 10.0
@@ -194,6 +229,35 @@ class PhotoBooth:
         kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
         frame[:] = cv.filter2D(frame, -1, kernel)
 
+    def sobel_x_image(self, frame):
+        if not self.sobel_x:
+            return
+
+        ksize = cv.getTrackbarPos("Sobel X kernel size", "PhotoBooth")
+        if ksize % 2 == 0:
+            ksize += 1  # Kernel size must be odd
+        sobelx = cv.Sobel(frame, cv.CV_64F, 1, 0, ksize=ksize)
+        frame[:] = cv.convertScaleAbs(sobelx)
+
+    def sobel_y_image(self, frame):
+        if not self.sobel_y:
+            return
+
+        ksize = cv.getTrackbarPos("Sobel Y kernel size", "PhotoBooth")
+        if ksize % 2 == 0:
+            ksize += 1  # Kernel size must be odd
+        sobely = cv.Sobel(frame, cv.CV_64F, 0, 1, ksize=ksize)
+        frame[:] = cv.convertScaleAbs(sobely)
+
+    def canny_image(self, frame):
+        if not self.canny:
+            return
+
+        thresh1 = cv.getTrackbarPos("Canny Threshold 1", "PhotoBooth")
+        thresh2 = cv.getTrackbarPos("Canny Threshold 2", "PhotoBooth")
+        edges = cv.Canny(frame, thresh1, thresh2)
+        frame[:] = cv.cvtColor(edges, cv.COLOR_GRAY2BGR)
+
     def save_image(self, frame):
         self.existing_images += 1
         cv.imwrite(
@@ -267,6 +331,9 @@ class PhotoBooth:
         self.threshold_image(frame)
         self.blur_image(frame)
         self.sharpen_image(frame)
+        self.sobel_x_image(frame)
+        self.sobel_y_image(frame)
+        self.canny_image(frame)
 
         # Process key inputs
         key = cv.waitKey(1)
@@ -290,21 +357,22 @@ class PhotoBooth:
             self.thresholding_image = not self.thresholding_image
         elif key == ord("b"):
             self.blurring_image = not self.blurring_image
-            if self.blurring_image:
-                cv.createTrackbar("Blur", "PhotoBooth", 5, 30, do_nothing)
-                cv.setTrackbarMin("Blur", "PhotoBooth", 5)
-            else:
-                # Save the current zoom value
-                zoom = cv.getTrackbarPos("Zoom", "PhotoBooth")
-
-                # Delete the window and re-create the zoom trackbar
-                cv.destroyWindow("PhotoBooth")
-                cv.namedWindow("PhotoBooth")
-                cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
-                cv.setTrackbarPos("Zoom", "PhotoBooth", zoom)
-
+            self.generate_window()
         elif key == ord("s"):
             self.sharpening_image = not self.sharpening_image
+        elif self.last_key == ord("g") and key == ord("x"):
+            self.sobel_x = not self.sobel_x
+            self.generate_window()
+        elif self.last_key == ord("g") and key == ord("y"):
+            self.sobel_y = not self.sobel_y
+            self.generate_window()
+        elif key == ord("d"):
+            self.canny = not self.canny
+            self.generate_window()
+
+        # Save the last valid key
+        if key != -1:
+            self.last_key = key
 
         if self.taking_video:
             self.add_frame_to_video(frame)
