@@ -4,6 +4,7 @@ import time
 
 import cv2 as cv
 import numpy as np
+from pynput import keyboard
 
 UPDATE_RATE = 30.0  # in Hz
 SCREEN_FLASH_PERIOD = 0.1  # s
@@ -27,11 +28,20 @@ class PhotoBooth:
         self.thresholding_image = False
         self.blurring_image = False
         self.sharpening_image = False
-        self.last_key = -1
         self.sobel_x = False
         self.sobel_y = False
         self.canny = False
         self.displaying_4_edges = False
+
+        # Key press tracking for debouncing
+        self.keys_pressed = set()
+        self.keys_currently_down = set()
+
+        # Set up keyboard listener
+        self.keyboard_listener = keyboard.Listener(
+            on_press=self._on_key_press, on_release=self._on_key_release
+        )
+        self.keyboard_listener.start()
 
         # Create an output directory if it doesn't exist
         curr_dir = os.path.dirname(os.path.abspath(__file__))
@@ -378,6 +388,37 @@ class PhotoBooth:
         self.out.release()
         print(f"Video saved as 'video_{self.existing_videos}.mp4'")
 
+    def _on_key_press(self, key):
+        """Callback for key press events"""
+        try:
+            key_str = key.char
+        except AttributeError:
+            # Special keys
+            key_str = str(key).replace("Key.", "")
+
+        if key_str:
+            self.keys_currently_down.add(key_str)
+
+    def _on_key_release(self, key):
+        """Callback for key release events"""
+        try:
+            key_str = key.char
+        except AttributeError:
+            # Special keys
+            key_str = str(key).replace("Key.", "")
+
+        if key_str and key_str in self.keys_currently_down:
+            self.keys_currently_down.remove(key_str)
+
+    def key_pressed(self, key_name):
+        """Helper function to detect single key press with debouncing"""
+        if key_name in self.keys_currently_down and key_name not in self.keys_pressed:
+            self.keys_pressed.add(key_name)
+            return True
+        elif key_name not in self.keys_currently_down and key_name in self.keys_pressed:
+            self.keys_pressed.remove(key_name)
+        return False
+
     def update(self):
         start_time = time.time()
         ret, frame = self.cap.read()
@@ -420,46 +461,61 @@ class PhotoBooth:
         self.canny_image(frame)
         self.display_4_edges(frame)
 
-        # Process key inputs
-        key = cv.waitKey(1)
-        if key == ord("c"):
+        # Process key inputs using keyboard module
+        # Keep cv.waitKey(1) for OpenCV event loop
+        # This allows the window to be responsive
+        cv.waitKey(1)
+
+        # Check for key presses
+        if self.key_pressed("c"):
             self.save_image(frame)
-        elif key == ord("v"):
+
+        if self.key_pressed("v"):
             self.taking_video = not self.taking_video
             if self.taking_video:
                 self.start_taking_video(frame)
             else:
                 self.stop_taking_video()
-        elif key == 27:  # ESC key
-            # Exit the loop
+
+        if self.key_pressed("esc"):
             self.manual_cleanup()
             return False
-        elif key == ord("e"):
+
+        if self.key_pressed("e"):
             self.extracting_pink = not self.extracting_pink
-        elif key == ord("r"):
+
+        if self.key_pressed("r"):
             self.rotating_image = not self.rotating_image
-        elif key == ord("t"):
+
+        if self.key_pressed("t"):
             self.thresholding_image = not self.thresholding_image
-        elif key == ord("b"):
+
+        if self.key_pressed("b"):
             self.blurring_image = not self.blurring_image
             self.generate_window()
-        elif key == ord("s"):
+
+        if self.key_pressed("s"):
             self.sharpening_image = not self.sharpening_image
-        elif self.last_key == ord("g") and key == ord("x"):
+
+        # Check for key combinations (g+x and g+y)
+        if ("g" in self.keys_currently_down and self.key_pressed("x")) or (
+            self.key_pressed("g") and "x" in self.keys_currently_down
+        ):
             self.sobel_x = not self.sobel_x
             self.generate_window()
-        elif self.last_key == ord("g") and key == ord("y"):
+
+        if ("g" in self.keys_currently_down and self.key_pressed("y")) or (
+            self.key_pressed("g") and "y" in self.keys_currently_down
+        ):
             self.sobel_y = not self.sobel_y
             self.generate_window()
-        elif key == ord("d"):
+
+        if self.key_pressed("d"):
             self.canny = not self.canny
             self.generate_window()
-        elif key == ord("4"):
-            self.displaying_4_edges = not self.displaying_4_edges
 
-        # Save the last valid key
-        if key != -1:
-            self.last_key = key
+        if self.key_pressed("4"):
+            self.displaying_4_edges = not self.displaying_4_edges
 
         if self.taking_video:
             self.add_frame_to_video(frame)
@@ -498,6 +554,8 @@ class PhotoBooth:
             self.stop_taking_video()
         self.cap.release()
         cv.destroyAllWindows()
+        if hasattr(self, "keyboard_listener"):
+            self.keyboard_listener.stop()
 
 
 if __name__ == "__main__":
