@@ -10,6 +10,7 @@ SCREEN_FLASH_PERIOD = 0.1  # s
 BORDER_THICKNESS = 0.01  # proportional to frame size
 LOGO_SIZE_RATIO = 0.2  # logo height as a proportion of frame height
 LOGO_BLEND_ALPHA = 0.3  # blending factor for logo overlay
+TILING_BORDER_SIZE = 5  # pixels
 
 
 def do_nothing(x):
@@ -30,6 +31,7 @@ class PhotoBooth:
         self.sobel_x = False
         self.sobel_y = False
         self.canny = False
+        self.displaying_4_edges = False
 
         # Create an output directory if it doesn't exist
         curr_dir = os.path.dirname(os.path.abspath(__file__))
@@ -258,6 +260,88 @@ class PhotoBooth:
         edges = cv.Canny(frame, thresh1, thresh2)
         frame[:] = cv.cvtColor(edges, cv.COLOR_GRAY2BGR)
 
+    def display_4_edges(self, frame):
+        if not self.displaying_4_edges:
+            return
+
+        original = frame.copy()
+
+        # Add a blur to the image to reduce noise
+        blurred = cv.GaussianBlur(original, (5, 5), 0)
+
+        # Custom laplacian implementation
+        laplacian = self.custom_lapacian(blurred)
+
+        # Custom sobel implementation
+        sobelx = self.custom_sobel_x(blurred)
+
+        # Custom sobel implementation
+        sobely = self.custom_sobel_y(blurred)
+
+        titles = ["Original", "Laplacian", "Sobel X", "Sobel Y"]
+        subframes = [original, laplacian, sobelx, sobely]
+        self.mosaic(frame, titles, subframes)
+
+    def custom_lapacian(self, frame):
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        laplacian_kernel = np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]])
+        laplacian = cv.filter2D(gray, cv.CV_64F, laplacian_kernel)
+        scaled = cv.convertScaleAbs(laplacian)
+        normalized = cv.normalize(scaled, None, 0, 255, cv.NORM_MINMAX, dtype=cv.CV_8U)
+        return cv.cvtColor(normalized, cv.COLOR_GRAY2BGR)
+
+    def custom_sobel_x(self, frame):
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        sobel_kernel_x = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]])
+        sobel_x = cv.filter2D(gray, cv.CV_64F, sobel_kernel_x)
+        scaled = cv.convertScaleAbs(sobel_x)
+        return cv.cvtColor(scaled, cv.COLOR_GRAY2BGR)
+
+    def custom_sobel_y(self, frame):
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        sobel_kernel_y = np.array([[-1, -2, -1], [0, 0, 0], [1, 2, 1]])
+        sobel_y = cv.filter2D(gray, cv.CV_64F, sobel_kernel_y)
+        scaled = cv.convertScaleAbs(sobel_y)
+        return cv.cvtColor(scaled, cv.COLOR_GRAY2BGR)
+
+    def mosaic(self, frame, titles, subframes):
+        # Make the frame white
+        frame[:] = 255
+
+        h, w = frame.shape[:2]
+        tile_h = (h - 3 * TILING_BORDER_SIZE) // 2
+        tile_w = (w - 3 * TILING_BORDER_SIZE) // 2
+
+        for i in range(2):
+            for j in range(2):
+                idx = i * 2 + j
+                if idx >= len(subframes):
+                    continue
+
+                # Resize the subframe
+                resized = cv.resize(subframes[idx], (tile_w, tile_h))
+
+                # Calculate the tile position
+                y1 = i * (tile_h + TILING_BORDER_SIZE) + TILING_BORDER_SIZE
+                y2 = y1 + tile_h
+                x1 = j * (tile_w + TILING_BORDER_SIZE) + TILING_BORDER_SIZE
+                x2 = x1 + tile_w
+
+                # Place the subframe into the main frame
+                frame[y1:y2, x1:x2] = resized
+
+                # Add the title in bottom left corner
+                cv.putText(
+                    frame,
+                    titles[idx],
+                    (x1 + 10, y2 - 10),
+                    cv.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 255, 255),
+                    1,
+                    cv.LINE_AA,
+                )
+
     def save_image(self, frame):
         self.existing_images += 1
         cv.imwrite(
@@ -334,6 +418,7 @@ class PhotoBooth:
         self.sobel_x_image(frame)
         self.sobel_y_image(frame)
         self.canny_image(frame)
+        self.display_4_edges(frame)
 
         # Process key inputs
         key = cv.waitKey(1)
@@ -369,6 +454,8 @@ class PhotoBooth:
         elif key == ord("d"):
             self.canny = not self.canny
             self.generate_window()
+        elif key == ord("4"):
+            self.displaying_4_edges = not self.displaying_4_edges
 
         # Save the last valid key
         if key != -1:
