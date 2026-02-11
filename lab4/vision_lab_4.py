@@ -32,6 +32,8 @@ class PhotoBooth:
         self.sobel_y = False
         self.canny = False
         self.displaying_4_edges = False
+        self.detecting_harris = False
+        self.detecting_sift = False
 
         # Key press tracking for debouncing
         self.keys_pressed = set()
@@ -352,6 +354,56 @@ class PhotoBooth:
                     cv.LINE_AA,
                 )
 
+    def detect_harris_corners(self, img):
+        if not self.detecting_harris:
+            return
+
+        # Convert the image to grayscale
+        gray = cv.cvtColor(img, cv.COLOR_BGR2GRAY)
+
+        # Apply the Harris corner detection
+        dst = cv.cornerHarris(gray, blockSize=4, ksize=7, k=0.04)
+
+        # Threshold corners for visualization
+        corner_coords = np.argwhere(dst > 0.20 * dst.max())
+
+        # Draw red pluses at corner locations
+        for coord in corner_coords:
+            y, x = coord[0], coord[1]
+            size = 8  # Size of the plus sign
+            cv.line(img, (x - size, y), (x + size, y), (0, 0, 255), 1)
+            cv.line(img, (x, y - size), (x, y + size), (0, 0, 255), 1)
+
+    def detect_sift_corners(self, img):
+        if not self.detecting_sift:
+            return
+
+        # Convert the image to grayscale
+        gray = cv.cvtColor(img, cv.COLOR_BGR2GRAY)
+
+        # Create a SIFT detector
+        sift = cv.SIFT_create(
+            nfeatures=0,
+            nOctaveLayers=6,
+            contrastThreshold=0.15,
+            edgeThreshold=7,
+            sigma=1.6,
+        )
+
+        keypoints = sift.detect(gray, None)
+
+        # Draw the keypoints on the image as green pluses with circles
+        for kp in keypoints:
+            x, y = int(kp.pt[0]), int(kp.pt[1])
+            size = int(kp.size)
+
+            # Draw circle around keypoint
+            cv.circle(img, (x, y), size, (0, 255, 0), 1)
+
+            # Draw plus sign
+            cv.line(img, (x - size // 2, y), (x + size // 2, y), (0, 255, 0), 1)
+            cv.line(img, (x, y - size // 2), (x, y + size // 2), (0, 255, 0), 1)
+
     def save_image(self, frame):
         self.existing_images += 1
         cv.imwrite(
@@ -460,6 +512,8 @@ class PhotoBooth:
         self.sobel_y_image(frame)
         self.canny_image(frame)
         self.display_4_edges(frame)
+        self.detect_harris_corners(frame)
+        self.detect_sift_corners(frame)
 
         # Process key inputs using keyboard module
         # Keep cv.waitKey(1) for OpenCV event loop
@@ -516,6 +570,12 @@ class PhotoBooth:
 
         if self.key_pressed("4"):
             self.displaying_4_edges = not self.displaying_4_edges
+
+        if self.key_pressed("h"):
+            self.detecting_harris = not self.detecting_harris
+
+        if self.key_pressed("f"):
+            self.detecting_sift = not self.detecting_sift
 
         if self.taking_video:
             self.add_frame_to_video(frame)
