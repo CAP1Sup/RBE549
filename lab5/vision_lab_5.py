@@ -12,6 +12,7 @@ BORDER_THICKNESS = 0.01  # proportional to frame size
 LOGO_SIZE_RATIO = 0.2  # logo height as a proportion of frame height
 LOGO_BLEND_ALPHA = 0.3  # blending factor for logo overlay
 TILING_BORDER_SIZE = 5  # pixels
+SURF_THRESHOLD = 400  # Threshold for SURF keypoint detection
 
 
 def do_nothing(x):
@@ -34,6 +35,7 @@ class PhotoBooth:
         self.displaying_4_edges = False
         self.detecting_harris = False
         self.detecting_sift = False
+        self.detecting_book = False
 
         # Key press tracking for debouncing
         self.keys_pressed = set()
@@ -108,6 +110,26 @@ class PhotoBooth:
         self.logo_width = int(self.logo_height * logo_aspect_ratio)
         self.logo_overlay = cv.resize(self.logo, (self.logo_width, self.logo_height))
 
+        # Initialize SURF detector and FLANN matcher for book detection
+        self.kp_detector = cv.xfeatures2d.SURF_create(SURF_THRESHOLD)
+        FLANN_INDEX_KDTREE = 1
+        self.kp_matcher = cv.FlannBasedMatcher(
+            dict(algorithm=FLANN_INDEX_KDTREE, trees=5), dict(checks=50)
+        )
+
+        # Load the book cover image and compute its keypoints and descriptors
+        book_img_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "my_book.jpg"
+        )
+        self.book_img = cv.imread(book_img_path, cv.IMREAD_GRAYSCALE)
+        if self.book_img is None:
+            print("Book cover image not found. Skipping book detection.")
+            return
+
+        self.book_kps, self.book_des = self.kp_detector.detectAndCompute(
+            self.book_img, None
+        )
+
     def generate_window(self, first_init=False):
         if not first_init:
             # Save the current zoom value
@@ -144,7 +166,11 @@ class PhotoBooth:
             cv.setTrackbarMin("Canny Threshold 2", "PhotoBooth", 1)
 
     def apply_zoom(self, frame):
-        zoom_level = (cv.getTrackbarPos("Zoom", "PhotoBooth") + 9) / 10.0
+        try:
+            zoom_level = (cv.getTrackbarPos("Zoom", "PhotoBooth") + 9) / 10.0
+        except cv.error:
+            print("Window was closed. Exiting...")
+            exit(0)
         if zoom_level > 1:
             # Calculate cropping sizes
             center_x, center_y = frame.shape[1] // 2, frame.shape[0] // 2
@@ -404,6 +430,39 @@ class PhotoBooth:
             cv.line(img, (x - size // 2, y), (x + size // 2, y), (0, 255, 0), 1)
             cv.line(img, (x, y - size // 2), (x, y + size // 2), (0, 255, 0), 1)
 
+    def detect_book(self, frame):
+        if not self.detecting_book:
+            return
+
+        # Convert the input image to grayscale and compute keypoints/descriptors
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        frame_kps, frame_des = self.kp_detector.detectAndCompute(gray, None)
+
+        # Match descriptors using keypoint matcher
+        matches = self.kp_matcher.knnMatch(self.book_des, frame_des, k=2)
+
+        # Apply Lowe's ratio test to filter good matches
+        good_matches = []
+        for m, n in matches:
+            if m.distance < 0.7 * n.distance:
+                good_matches.append(m)
+
+        # If there aren't enough good matches, erase the list of matches
+        if len(good_matches) < 10:
+            good_matches = []
+
+        # Draw the matches
+        img_matches = cv.drawMatches(
+            self.book_img,
+            self.book_kps,
+            frame,
+            frame_kps,
+            good_matches,
+            None,
+            flags=cv.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS,
+        )
+        frame[:] = cv.resize(img_matches, (frame.shape[1], frame.shape[0]))
+
     def save_image(self, frame):
         self.existing_images += 1
         cv.imwrite(
@@ -514,6 +573,7 @@ class PhotoBooth:
         self.display_4_edges(frame)
         self.detect_harris_corners(frame)
         self.detect_sift_corners(frame)
+        self.detect_book(frame)
 
         # Process key inputs using keyboard module
         # Keep cv.waitKey(1) for OpenCV event loop
@@ -577,6 +637,9 @@ class PhotoBooth:
         if self.key_pressed("f"):
             self.detecting_sift = not self.detecting_sift
 
+        if self.key_pressed("m"):
+            self.detecting_book = not self.detecting_book
+
         if self.taking_video:
             self.add_frame_to_video(frame)
 
@@ -584,16 +647,6 @@ class PhotoBooth:
         if self.flash_frames_remain > 0:
             frame[:] = 255  # Set frame to white
             self.flash_frames_remain -= 1
-
-        # Check if window was closed
-        try:
-            if cv.getWindowProperty("PhotoBooth", cv.WND_PROP_VISIBLE) < 1:
-                self.manual_cleanup()
-                return False
-        except cv.error:
-            # Window was destroyed
-            self.manual_cleanup()
-            return False
 
         # Display the resulting frame
         cv.imshow("PhotoBooth", frame)
