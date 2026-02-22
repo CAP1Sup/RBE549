@@ -1,0 +1,6 @@
+pynput
+opencv-python
+opencv-contrib-python
+numpy
+imutils
+numba
