@@ -4,6 +4,7 @@ import time
 
 import cv2 as cv
 import numpy as np
+from cv2.typing import MatLike
 from pynput import keyboard
 
 UPDATE_RATE = 30.0  # in Hz
@@ -36,6 +37,8 @@ class PhotoBooth:
         self.detecting_harris = False
         self.detecting_sift = False
         self.detecting_book = False
+
+        self.pano_imgs = []  # List to store images for panorama stitching
 
         # Key press tracking for debouncing
         self.keys_pressed = set()
@@ -130,10 +133,13 @@ class PhotoBooth:
             self.book_img, None
         )
 
+        # Create pano stitcher
+        self.pano_stitcher = cv.Stitcher_create()
+
     def generate_window(self, first_init=False):
         if not first_init:
             # Save the current zoom value
-            zoom = cv.getTrackbarPos("Zoom", "PhotoBooth")
+            zoom = self.read_trackbar("Zoom")
 
             # Delete the old window
             cv.destroyWindow("PhotoBooth")
@@ -165,12 +171,16 @@ class PhotoBooth:
             cv.createTrackbar("Canny Threshold 2", "PhotoBooth", 1, 5000, do_nothing)
             cv.setTrackbarMin("Canny Threshold 2", "PhotoBooth", 1)
 
-    def apply_zoom(self, frame):
+    def read_trackbar(self, name: str):
         try:
-            zoom_level = (cv.getTrackbarPos("Zoom", "PhotoBooth") + 9) / 10.0
+            return cv.getTrackbarPos(name, "PhotoBooth")
         except cv.error:
             print("Window was closed. Exiting...")
             exit(0)
+
+    def apply_zoom(self, frame: MatLike):
+        zoom_level = (self.read_trackbar("Zoom") + 9) / 10.0
+
         if zoom_level > 1:
             # Calculate cropping sizes
             center_x, center_y = frame.shape[1] // 2, frame.shape[0] // 2
@@ -186,7 +196,7 @@ class PhotoBooth:
             crop = frame[y1:y2, x1:x2]
             frame[:] = cv.resize(crop, old_size)
 
-    def apply_timestamp(self, frame):
+    def apply_timestamp(self, frame: MatLike):
         timestamp = time.strftime("%Y/%m/%d %H:%M")
         cv.putText(
             frame,
@@ -199,7 +209,7 @@ class PhotoBooth:
             cv.LINE_AA,
         )
 
-    def copy_corner(self, frame):
+    def copy_corner(self, frame: MatLike):
         # Add padding to ensure that the full text is captured
         text_padding = 10
         frame[
@@ -210,7 +220,7 @@ class PhotoBooth:
             self.text_x - text_padding : self.text_x + self.text_size[0] + text_padding,
         ]
 
-    def apply_logo(self, frame):
+    def apply_logo(self, frame: MatLike):
         if self.logo is None:
             return
 
@@ -229,7 +239,7 @@ class PhotoBooth:
         # Place the blended image back into the frame
         frame[10 : 10 + self.logo_height, 10 : 10 + self.logo_width] = blended
 
-    def extract_pink(self, frame):
+    def extract_pink(self, frame: MatLike):
         if not self.extracting_pink:
             return
 
@@ -239,7 +249,7 @@ class PhotoBooth:
         mask = cv.inRange(hsv, lower_pink, upper_pink)
         frame[:] = cv.bitwise_and(frame, frame, mask=mask)
 
-    def rotate_image(self, frame):
+    def rotate_image(self, frame: MatLike):
         if not self.rotating_image:
             return
 
@@ -247,7 +257,7 @@ class PhotoBooth:
         M = cv.getRotationMatrix2D(center, 10, 1.0)
         frame[:] = cv.warpAffine(frame, M, (frame.shape[1], frame.shape[0]))
 
-    def threshold_image(self, frame):
+    def threshold_image(self, frame: MatLike):
         if not self.thresholding_image:
             return
 
@@ -255,50 +265,50 @@ class PhotoBooth:
         _, thresh = cv.threshold(gray, 128, 255, cv.THRESH_BINARY)
         frame[:] = cv.cvtColor(thresh, cv.COLOR_GRAY2BGR)
 
-    def blur_image(self, frame):
+    def blur_image(self, frame: MatLike):
         if not self.blurring_image:
             return
 
-        blur_value = cv.getTrackbarPos("Blur", "PhotoBooth")
+        blur_value = self.read_trackbar("Blur")
         frame[:] = cv.GaussianBlur(frame, (0, 0), blur_value)
 
-    def sharpen_image(self, frame):
+    def sharpen_image(self, frame: MatLike):
         if not self.sharpening_image:
             return
 
         kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
         frame[:] = cv.filter2D(frame, -1, kernel)
 
-    def sobel_x_image(self, frame):
+    def sobel_x_image(self, frame: MatLike):
         if not self.sobel_x:
             return
 
-        ksize = cv.getTrackbarPos("Sobel X kernel size", "PhotoBooth")
+        ksize = self.read_trackbar("Sobel X kernel size")
         if ksize % 2 == 0:
             ksize += 1  # Kernel size must be odd
         sobelx = cv.Sobel(frame, cv.CV_64F, 1, 0, ksize=ksize)
         frame[:] = cv.convertScaleAbs(sobelx)
 
-    def sobel_y_image(self, frame):
+    def sobel_y_image(self, frame: MatLike):
         if not self.sobel_y:
             return
 
-        ksize = cv.getTrackbarPos("Sobel Y kernel size", "PhotoBooth")
+        ksize = self.read_trackbar("Sobel Y kernel size")
         if ksize % 2 == 0:
             ksize += 1  # Kernel size must be odd
         sobely = cv.Sobel(frame, cv.CV_64F, 0, 1, ksize=ksize)
         frame[:] = cv.convertScaleAbs(sobely)
 
-    def canny_image(self, frame):
+    def canny_image(self, frame: MatLike):
         if not self.canny:
             return
 
-        thresh1 = cv.getTrackbarPos("Canny Threshold 1", "PhotoBooth")
-        thresh2 = cv.getTrackbarPos("Canny Threshold 2", "PhotoBooth")
+        thresh1 = self.read_trackbar("Canny Threshold 1")
+        thresh2 = self.read_trackbar("Canny Threshold 2")
         edges = cv.Canny(frame, thresh1, thresh2)
         frame[:] = cv.cvtColor(edges, cv.COLOR_GRAY2BGR)
 
-    def display_4_edges(self, frame):
+    def display_4_edges(self, frame: MatLike):
         if not self.displaying_4_edges:
             return
 
@@ -320,7 +330,7 @@ class PhotoBooth:
         subframes = [original, laplacian, sobelx, sobely]
         self.mosaic(frame, titles, subframes)
 
-    def custom_lapacian(self, frame):
+    def custom_lapacian(self, frame: MatLike):
         gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
         laplacian_kernel = np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]])
         laplacian = cv.filter2D(gray, cv.CV_64F, laplacian_kernel)
@@ -328,21 +338,21 @@ class PhotoBooth:
         normalized = cv.normalize(scaled, None, 0, 255, cv.NORM_MINMAX, dtype=cv.CV_8U)
         return cv.cvtColor(normalized, cv.COLOR_GRAY2BGR)
 
-    def custom_sobel_x(self, frame):
+    def custom_sobel_x(self, frame: MatLike):
         gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
         sobel_kernel_x = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]])
         sobel_x = cv.filter2D(gray, cv.CV_64F, sobel_kernel_x)
         scaled = cv.convertScaleAbs(sobel_x)
         return cv.cvtColor(scaled, cv.COLOR_GRAY2BGR)
 
-    def custom_sobel_y(self, frame):
+    def custom_sobel_y(self, frame: MatLike):
         gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
         sobel_kernel_y = np.array([[-1, -2, -1], [0, 0, 0], [1, 2, 1]])
         sobel_y = cv.filter2D(gray, cv.CV_64F, sobel_kernel_y)
         scaled = cv.convertScaleAbs(sobel_y)
         return cv.cvtColor(scaled, cv.COLOR_GRAY2BGR)
 
-    def mosaic(self, frame, titles, subframes):
+    def mosaic(self, frame: MatLike, titles: list[str], subframes: list[MatLike]):
         # Make the frame white
         frame[:] = 255
 
@@ -380,7 +390,7 @@ class PhotoBooth:
                     cv.LINE_AA,
                 )
 
-    def detect_harris_corners(self, img):
+    def detect_harris_corners(self, img: MatLike):
         if not self.detecting_harris:
             return
 
@@ -400,7 +410,7 @@ class PhotoBooth:
             cv.line(img, (x - size, y), (x + size, y), (0, 0, 255), 1)
             cv.line(img, (x, y - size), (x, y + size), (0, 0, 255), 1)
 
-    def detect_sift_corners(self, img):
+    def detect_sift_corners(self, img: MatLike):
         if not self.detecting_sift:
             return
 
@@ -430,7 +440,7 @@ class PhotoBooth:
             cv.line(img, (x - size // 2, y), (x + size // 2, y), (0, 255, 0), 1)
             cv.line(img, (x, y - size // 2), (x, y + size // 2), (0, 255, 0), 1)
 
-    def detect_book(self, frame):
+    def detect_book(self, frame: MatLike):
         if not self.detecting_book:
             return
 
@@ -463,7 +473,7 @@ class PhotoBooth:
         )
         frame[:] = cv.resize(img_matches, (frame.shape[1], frame.shape[0]))
 
-    def save_image(self, frame):
+    def save_image(self, frame: MatLike, flash=True):
         self.existing_images += 1
         cv.imwrite(
             os.path.join(self.output_dir, f"img_{self.existing_images}.jpg"), frame
@@ -471,9 +481,34 @@ class PhotoBooth:
         print(f"Image captured and saved as 'img_{self.existing_images}.jpg'")
 
         # Trigger screen flash
+        if flash:
+            self.flash_frames_remain = int(SCREEN_FLASH_PERIOD * UPDATE_RATE)
+
+    def add_img_to_pano(self, frame: MatLike):
+        self.pano_imgs.append(frame.copy())
+        print(f"Captured image for panorama stitching (total: {len(self.pano_imgs)})")
+
+        # Trigger screen flash
         self.flash_frames_remain = int(SCREEN_FLASH_PERIOD * UPDATE_RATE)
 
-    def start_taking_video(self, frame):
+    def save_pano(self):
+        if not self.pano_imgs:
+            print("No images to stitch into panorama.")
+            return
+
+        if len(self.pano_imgs) < 2:
+            print("Need at least 2 images to stitch a panorama.")
+            return
+
+        status, stitched = self.pano_stitcher.stitch(self.pano_imgs)
+        if status == cv.Stitcher_OK:
+            print("Panorama stitched successfully.")
+            self.save_image(stitched, flash=False)
+        else:
+            print("Failed to stitch panorama.")
+        self.pano_imgs.clear()
+
+    def start_taking_video(self, frame: MatLike):
         # Create a VideoWriter object using the current frame size
         self.existing_videos += 1
         height, width = frame.shape[:2]
@@ -492,7 +527,7 @@ class PhotoBooth:
 
         print(f"Started recording video 'video_{self.existing_videos}.mp4'")
 
-    def add_frame_to_video(self, frame):
+    def add_frame_to_video(self, frame: MatLike):
         self.out.write(frame)
 
     def stop_taking_video(self):
@@ -640,10 +675,17 @@ class PhotoBooth:
         if self.key_pressed("m"):
             self.detecting_book = not self.detecting_book
 
+        if self.key_pressed("p"):
+            self.add_img_to_pano(frame)
+
+        if self.key_pressed("o"):
+            self.save_pano()
+
         if self.taking_video:
             self.add_frame_to_video(frame)
 
         # Add the screen flash if there are frames
+        # Done at the end so it is only visible to user
         if self.flash_frames_remain > 0:
             frame[:] = 255  # Set frame to white
             self.flash_frames_remain -= 1
