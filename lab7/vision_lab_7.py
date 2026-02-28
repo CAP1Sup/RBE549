@@ -1,6 +1,7 @@
 import atexit
 import os
 import time
+from threading import Event, Lock, Thread
 
 import cv2 as cv
 import numpy as np
@@ -14,6 +15,15 @@ LOGO_SIZE_RATIO = 0.2  # logo height as a proportion of frame height
 LOGO_BLEND_ALPHA = 0.3  # blending factor for logo overlay
 TILING_BORDER_SIZE = 5  # pixels
 SURF_THRESHOLD = 400  # Threshold for SURF keypoint detection
+
+# HDR video settings
+HDR_GAIN = 5
+# Put medium last so the preview looks decent
+EXPOSURE_VALUES = {"low": 100, "high": 625, "medium": 300}
+SETTLE_FRAMES = (
+    4  # Frames to discard after changing exposure (must exceed V4L2 buffer depth)
+)
+HDR_FRAME_DIV = len(EXPOSURE_VALUES) * (SETTLE_FRAMES + 1)
 
 
 def do_nothing(x):
@@ -37,6 +47,11 @@ class PhotoBooth:
         self.detecting_harris = False
         self.detecting_sift = False
         self.detecting_book = False
+        self.recording_hdr_video = Event()
+
+        self.hdr_video_threads: list[Thread] = (
+            []
+        )  # List to keep track of HDR video threads
 
         self.pano_imgs = []  # List to store images for panorama stitching
 
@@ -67,20 +82,24 @@ class PhotoBooth:
             [
                 f
                 for f in os.listdir(self.output_dir)
-                if f.startswith("video_") and f.endswith(".mp4")
+                if (f.startswith("video_") and f.endswith(".avi"))
+                or (f.startswith("hdr_final_") and f.endswith(".avi"))
             ]
         )
 
         self.generate_window(first_init=True)
-        self.cap = cv.VideoCapture(0)
+        self.cap = cv.VideoCapture(0, cv.CAP_V4L2)
+        self.cap_lock = Lock()
         if not self.cap.isOpened():
             print("Unable to open camera")
             exit()
+        self.reset_cam_to_defaults()
 
         atexit.register(self.auto_cleanup)
 
         # Pull a frame
-        ret, frame = self.cap.read()
+        with self.cap_lock:
+            ret, frame = self.cap.read()
 
         if not ret:
             print("Can't receive frame. Exiting ...")
@@ -222,6 +241,7 @@ class PhotoBooth:
 
     def apply_logo(self, frame: MatLike):
         if self.logo is None:
+            print("Logo not loaded. Skipping logo overlay.")
             return
 
         # Define the region of interest (ROI) in the frame
@@ -508,31 +528,164 @@ class PhotoBooth:
             print("Failed to stitch panorama.")
         self.pano_imgs.clear()
 
-    def start_taking_video(self, frame: MatLike):
+    def create_video_file(self, filename: str, frame_rate_divisor=1):
+        fourcc = cv.VideoWriter_fourcc(*"MJPG")
+        return cv.VideoWriter(
+            os.path.join(self.output_dir, filename),
+            fourcc,
+            UPDATE_RATE // frame_rate_divisor,
+            (
+                int(self.cap.get(cv.CAP_PROP_FRAME_WIDTH) + 2 * self.border_thickness),
+                int(self.cap.get(cv.CAP_PROP_FRAME_HEIGHT) + 2 * self.border_thickness),
+            ),
+        )
+
+    def start_taking_video(self):
         # Create a VideoWriter object using the current frame size
         self.existing_videos += 1
-        height, width = frame.shape[:2]
-        fourcc = cv.VideoWriter_fourcc(*"MJPG")
-        self.out = cv.VideoWriter(
-            os.path.join(self.output_dir, f"video_{self.existing_videos}.mp4"),
-            fourcc,
-            UPDATE_RATE,
-            (width, height),
-        )
+        self.out = self.create_video_file(f"video_{self.existing_videos}.avi")
 
         if not self.out.isOpened():
             print("Failed to open video writer")
             self.taking_video = False
             return
 
-        print(f"Started recording video 'video_{self.existing_videos}.mp4'")
+        print(f"Started recording video 'video_{self.existing_videos}.avi'")
 
     def add_frame_to_video(self, frame: MatLike):
         self.out.write(frame)
 
     def stop_taking_video(self):
         self.out.release()
-        print(f"Video saved as 'video_{self.existing_videos}.mp4'")
+        print(f"Video saved as 'video_{self.existing_videos}.avi'")
+
+    def start_taking_hdr_video(self):
+        self.recording_hdr_video.set()
+        self.existing_videos += 1
+
+        # Switch to manual exposure mode so that we can set specific exposures for HDR
+        # Start with the lowest exposure
+        self.cap.set(cv.CAP_PROP_AUTO_EXPOSURE, 1)
+        self.cap.set(cv.CAP_PROP_EXPOSURE, EXPOSURE_VALUES["low"])
+        self.cap.set(cv.CAP_PROP_GAIN, HDR_GAIN)
+
+        for _ in range(SETTLE_FRAMES):
+            self.cap.read()  # Discard frames to let the new exposure settle
+
+        # Spawn an individual thread for each exposure level
+        for name, exposure_value in EXPOSURE_VALUES.items():
+            thread = Thread(
+                target=self.record_hdr_exposure,
+                args=(name, exposure_value),
+            )
+            thread.start()
+            self.hdr_video_threads.append(thread)
+        print("Started recording HDR video")
+
+    def record_hdr_exposure(self, name, exposure_value):
+        """Record video for a single exposure level in its own thread."""
+        writer = self.create_video_file(
+            f"hdr_{name}_{self.existing_videos}.avi",
+            frame_rate_divisor=HDR_FRAME_DIV,
+        )
+        if not writer.isOpened():
+            print(f"Failed to create video writer for {name} exposure")
+            return
+
+        while self.recording_hdr_video.is_set():
+            with self.cap_lock:
+                # Set the exposure
+                self.cap.set(cv.CAP_PROP_EXPOSURE, exposure_value)
+
+                # Discard frames to let the new exposure settle
+                for _ in range(SETTLE_FRAMES):
+                    if not self.recording_hdr_video.is_set():
+                        break
+                    self.cap.read()
+
+                # Capture the actual frame at the correct exposure
+                ret, frame = self.cap.read()
+                if ret:
+                    frame = self.apply_effects(
+                        frame
+                    )  # Apply effects to the HDR frames as well
+                    writer.write(frame)
+
+        writer.release()
+        print(f"HDR video '{name}' saved as 'hdr_{name}_{self.existing_videos}.avi'")
+
+    def stop_taking_hdr_video(self):
+        self.recording_hdr_video.clear()
+        for thread in self.hdr_video_threads:
+            thread.join()
+        self.hdr_video_threads.clear()
+
+        # Reset camera to default
+        self.reset_cam_to_defaults()
+
+        print("Stopped recording HDR video, merging final HDR video...")
+
+        # Load the exposure videos
+        exposure_videos: list[cv.VideoCapture] = []
+        for exposure in EXPOSURE_VALUES.keys():
+            input_path = os.path.join(
+                self.output_dir, f"hdr_{exposure}_{self.existing_videos}.avi"
+            )
+            if os.path.exists(input_path):
+                exposure_videos.append(cv.VideoCapture(input_path))
+
+        # Create new video file for the final HDR video
+        out = self.create_video_file(
+            f"hdr_final_{self.existing_videos}.avi",
+            frame_rate_divisor=HDR_FRAME_DIV,
+        )
+
+        # Set up the printing variables for the loop
+        frame_count = 1
+        total_frames = int(exposure_videos[0].get(cv.CAP_PROP_FRAME_COUNT))
+
+        # Loop through the frames, merge them, and write to the output video
+        merge_mertens = cv.createMergeMertens()
+        while True:
+            print(f"Processing frame: {frame_count} of {total_frames}", end="\r")
+            frames = []
+            for cap in exposure_videos:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                frames.append(frame)
+
+            if len(frames) != len(EXPOSURE_VALUES):
+                break  # Out of frames
+
+            # Merge the frames into a single HDR frame
+            hdr_frame = merge_mertens.process(frames)
+            hdr_frame_8bit = np.clip(hdr_frame * 255, 0, 255).astype("uint8")
+
+            # Add a HDR watermark to the bottom left corner
+            cv.putText(
+                hdr_frame_8bit,
+                "HDR",
+                (15, hdr_frame_8bit.shape[0] - 20),
+                cv.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2,
+                cv.LINE_AA,
+            )
+
+            # Write the HDR frame to the output video
+            out.write(hdr_frame_8bit)
+            frame_count += 1
+
+        out.release()
+        print(f"Processing frame: {total_frames} of {total_frames}")
+        print("Final HDR video saved.")
+
+    def reset_cam_to_defaults(self):
+        self.cap.set(cv.CAP_PROP_AUTO_EXPOSURE, 3)  # Auto mode
+        self.cap.set(cv.CAP_PROP_BRIGHTNESS, 0)
+        self.cap.set(cv.CAP_PROP_GAIN, 1)
 
     def _on_key_press(self, key):
         """Callback for key press events"""
@@ -565,21 +718,9 @@ class PhotoBooth:
             self.keys_pressed.remove(key_name)
         return False
 
-    def update(self):
-        start_time = time.time()
-        ret, frame = self.cap.read()
-
-        if not ret:
-            print("Can't receive frame. Exiting ...")
-            return False
-
-        # Apply zoom based on trackbar position
+    def apply_effects(self, frame: MatLike):
         self.apply_zoom(frame)
-
-        # Add a date and time stamp in the bottom right corner
         self.apply_timestamp(frame)
-
-        # Copy the bottom right corner to the top right corner
         self.copy_corner(frame)
 
         # Add a red border
@@ -593,10 +734,7 @@ class PhotoBooth:
             value=[0, 0, 255],
         )
 
-        # Add the OpenCV logo to the top-left corner
         self.apply_logo(frame)
-
-        # Apply image processing effects
         self.extract_pink(frame)
         self.rotate_image(frame)
         self.threshold_image(frame)
@@ -610,6 +748,20 @@ class PhotoBooth:
         self.detect_sift_corners(frame)
         self.detect_book(frame)
 
+        return frame
+
+    def update(self):
+        start_time = time.time()
+        with self.cap_lock:
+            ret, frame = self.cap.read()
+
+        if not ret:
+            print("Can't receive frame. Exiting ...")
+            return False
+
+        # Apply image processing effects based on current state
+        frame = self.apply_effects(frame)
+
         # Process key inputs using keyboard module
         # Keep cv.waitKey(1) for OpenCV event loop
         # This allows the window to be responsive
@@ -622,7 +774,7 @@ class PhotoBooth:
         if self.key_pressed("v"):
             self.taking_video = not self.taking_video
             if self.taking_video:
-                self.start_taking_video(frame)
+                self.start_taking_video()
             else:
                 self.stop_taking_video()
 
@@ -684,6 +836,12 @@ class PhotoBooth:
         if self.taking_video:
             self.add_frame_to_video(frame)
 
+        if self.key_pressed("l"):
+            if not self.recording_hdr_video.is_set():
+                self.start_taking_hdr_video()
+            else:
+                self.stop_taking_hdr_video()
+
         # Add the screen flash if there are frames
         # Done at the end so it is only visible to user
         if self.flash_frames_remain > 0:
@@ -707,6 +865,12 @@ class PhotoBooth:
     def auto_cleanup(self):
         if self.taking_video:
             self.stop_taking_video()
+
+        self.recording_hdr_video.clear()
+        for thread in self.hdr_video_threads:
+            thread.join(timeout=1)
+        self.hdr_video_threads.clear()
+
         self.cap.release()
         cv.destroyAllWindows()
         if hasattr(self, "keyboard_listener"):
