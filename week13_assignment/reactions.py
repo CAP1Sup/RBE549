@@ -3,13 +3,10 @@ import os
 import time
 
 import cv2 as cv
-import numpy as np
+from cv2.typing import MatLike
 
 UPDATE_RATE = 30.0  # in Hz
 SCREEN_FLASH_PERIOD = 0.1  # s
-BORDER_THICKNESS = 0.01  # proportional to frame size
-LOGO_SIZE_RATIO = 0.2  # logo height as a proportion of frame height
-LOGO_BLEND_ALPHA = 0.3  # blending factor for logo overlay
 
 
 def do_nothing(x):
@@ -21,11 +18,6 @@ class PhotoBooth:
         # Internal state tracking
         self.flash_frames_remain = 0
         self.taking_video = False
-        self.extracting_pink = False
-        self.rotating_image = False
-        self.thresholding_image = False
-        self.blurring_image = False
-        self.sharpening_image = False
 
         # Create an output directory if it doesn't exist
         curr_dir = os.path.dirname(os.path.abspath(__file__))
@@ -44,12 +36,12 @@ class PhotoBooth:
             [
                 f
                 for f in os.listdir(self.output_dir)
-                if f.startswith("video_") and f.endswith(".mp4")
+                if f.startswith("video_") and f.endswith(".avi")
             ]
         )
 
-        cv.namedWindow("PhotoBooth")
-        self.cap = cv.VideoCapture(0)
+        self.generate_window(first_init=True)
+        self.cap = cv.VideoCapture(0, cv.CAP_V4L2)
         if not self.cap.isOpened():
             print("Unable to open camera")
             exit()
@@ -69,33 +61,36 @@ class PhotoBooth:
         self.text_size = cv.getTextSize(
             timestamp, cv.FONT_HERSHEY_SIMPLEX, self.font_scale, 1
         )[0]
-        self.text_x = frame.shape[1] - self.text_size[0] - 10
-        self.text_y = frame.shape[0] - 10
-        self.border_thickness = int(
-            BORDER_THICKNESS * min(frame.shape[0], frame.shape[1])
-        )
+        self.timestamp_x = frame.shape[1] - self.text_size[0] - 10
+        self.timestamp_y = frame.shape[0] - 10
 
-        # Add zoom trackbar
+    def generate_window(self, first_init=False):
+        if not first_init:
+            # Save the current zoom value
+            zoom = self.read_trackbar("Zoom")
+
+            # Delete the old window
+            cv.destroyWindow("PhotoBooth")
+
+        # Create a new window and trackbar
+        cv.namedWindow("PhotoBooth")
         cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
         cv.setTrackbarMin("Zoom", "PhotoBooth", 1)
 
-        # Load the OpenCV logo
-        self.logo = None
-        logo_path = os.path.join(curr_dir, "opencv_logo.png")
-        logo = cv.imread(logo_path)
-        if logo is None:
-            print("OpenCV logo not found. Skipping logo overlay.")
-            return
-        self.logo = logo
+        if not first_init:
+            # Restore the zoom value
+            cv.setTrackbarPos("Zoom", "PhotoBooth", zoom)
 
-        # Resize logo based on frame size
-        self.logo_height = int(LOGO_SIZE_RATIO * frame.shape[0])
-        logo_aspect_ratio = self.logo.shape[1] / self.logo.shape[0]
-        self.logo_width = int(self.logo_height * logo_aspect_ratio)
-        self.logo_overlay = cv.resize(self.logo, (self.logo_width, self.logo_height))
+    def read_trackbar(self, name: str):
+        try:
+            return cv.getTrackbarPos(name, "PhotoBooth")
+        except cv.error:
+            print("Window was closed. Exiting...")
+            exit(0)
 
-    def apply_zoom(self, frame):
-        zoom_level = (cv.getTrackbarPos("Zoom", "PhotoBooth") + 9) / 10.0
+    def apply_zoom(self, frame: MatLike):
+        zoom_level = (self.read_trackbar("Zoom") + 9) / 10.0
+
         if zoom_level > 1:
             # Calculate cropping sizes
             center_x, center_y = frame.shape[1] // 2, frame.shape[0] // 2
@@ -111,88 +106,18 @@ class PhotoBooth:
             crop = frame[y1:y2, x1:x2]
             frame[:] = cv.resize(crop, old_size)
 
-    def apply_timestamp(self, frame):
+    def apply_timestamp(self, frame: MatLike):
         timestamp = time.strftime("%Y/%m/%d %H:%M")
         cv.putText(
             frame,
             timestamp,
-            (self.text_x, self.text_y),
+            (self.timestamp_x, self.timestamp_y),
             cv.FONT_HERSHEY_SIMPLEX,
             self.font_scale,
             (255, 255, 255),
             1,
             cv.LINE_AA,
         )
-
-    def copy_corner(self, frame):
-        # Add padding to ensure that the full text is captured
-        text_padding = 10
-        frame[
-            0 : self.text_size[1] + 2 * text_padding,
-            -self.text_size[0] - 10 - 2 * text_padding : -10,
-        ] = frame[
-            self.text_y - self.text_size[1] - text_padding : self.text_y + text_padding,
-            self.text_x - text_padding : self.text_x + self.text_size[0] + text_padding,
-        ]
-
-    def apply_logo(self, frame):
-        if self.logo is None:
-            return
-
-        # Define the region of interest (ROI) in the frame
-        roi = frame[10 : 10 + self.logo_height, 10 : 10 + self.logo_width]
-
-        # Blend the logo with the ROI
-        blended = cv.addWeighted(
-            roi,
-            1 - LOGO_BLEND_ALPHA,
-            self.logo_overlay,
-            LOGO_BLEND_ALPHA,
-            0,
-        )
-
-        # Place the blended image back into the frame
-        frame[10 : 10 + self.logo_height, 10 : 10 + self.logo_width] = blended
-
-    def extract_pink(self, frame):
-        if not self.extracting_pink:
-            return
-
-        hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
-        lower_pink = (140, 100, 100)
-        upper_pink = (170, 255, 255)
-        mask = cv.inRange(hsv, lower_pink, upper_pink)
-        frame[:] = cv.bitwise_and(frame, frame, mask=mask)
-
-    def rotate_image(self, frame):
-        if not self.rotating_image:
-            return
-
-        center = (frame.shape[1] // 2, frame.shape[0] // 2)
-        M = cv.getRotationMatrix2D(center, 10, 1.0)
-        frame[:] = cv.warpAffine(frame, M, (frame.shape[1], frame.shape[0]))
-
-    def threshold_image(self, frame):
-        if not self.thresholding_image:
-            return
-
-        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
-        _, thresh = cv.threshold(gray, 128, 255, cv.THRESH_BINARY)
-        frame[:] = cv.cvtColor(thresh, cv.COLOR_GRAY2BGR)
-
-    def blur_image(self, frame):
-        if not self.blurring_image:
-            return
-
-        blur_value = cv.getTrackbarPos("Blur", "PhotoBooth")
-        frame[:] = cv.GaussianBlur(frame, (0, 0), blur_value)
-
-    def sharpen_image(self, frame):
-        if not self.sharpening_image:
-            return
-
-        kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
-        frame[:] = cv.filter2D(frame, -1, kernel)
 
     def save_image(self, frame):
         self.existing_images += 1
@@ -210,7 +135,7 @@ class PhotoBooth:
         height, width = frame.shape[:2]
         fourcc = cv.VideoWriter_fourcc(*"MJPG")
         self.out = cv.VideoWriter(
-            os.path.join(self.output_dir, f"video_{self.existing_videos}.mp4"),
+            os.path.join(self.output_dir, f"video_{self.existing_videos}.avi"),
             fourcc,
             UPDATE_RATE,
             (width, height),
@@ -221,14 +146,14 @@ class PhotoBooth:
             self.taking_video = False
             return
 
-        print(f"Started recording video 'video_{self.existing_videos}.mp4'")
+        print(f"Started recording video 'video_{self.existing_videos}.avi'")
 
     def add_frame_to_video(self, frame):
         self.out.write(frame)
 
     def stop_taking_video(self):
         self.out.release()
-        print(f"Video saved as 'video_{self.existing_videos}.mp4'")
+        print(f"Video saved as 'video_{self.existing_videos}.avi'")
 
     def update(self):
         start_time = time.time()
@@ -244,30 +169,6 @@ class PhotoBooth:
         # Add a date and time stamp in the bottom right corner
         self.apply_timestamp(frame)
 
-        # Copy the bottom right corner to the top right corner
-        self.copy_corner(frame)
-
-        # Add a red border
-        frame = cv.copyMakeBorder(
-            frame,
-            self.border_thickness,
-            self.border_thickness,
-            self.border_thickness,
-            self.border_thickness,
-            cv.BORDER_CONSTANT,
-            value=[0, 0, 255],
-        )
-
-        # Add the OpenCV logo to the top-left corner
-        self.apply_logo(frame)
-
-        # Apply image processing effects
-        self.extract_pink(frame)
-        self.rotate_image(frame)
-        self.threshold_image(frame)
-        self.blur_image(frame)
-        self.sharpen_image(frame)
-
         # Process key inputs
         key = cv.waitKey(1)
         if key == ord("c"):
@@ -282,29 +183,6 @@ class PhotoBooth:
             # Exit the loop
             self.manual_cleanup()
             return False
-        elif key == ord("e"):
-            self.extracting_pink = not self.extracting_pink
-        elif key == ord("r"):
-            self.rotating_image = not self.rotating_image
-        elif key == ord("t"):
-            self.thresholding_image = not self.thresholding_image
-        elif key == ord("b"):
-            self.blurring_image = not self.blurring_image
-            if self.blurring_image:
-                cv.createTrackbar("Blur", "PhotoBooth", 5, 30, do_nothing)
-                cv.setTrackbarMin("Blur", "PhotoBooth", 5)
-            else:
-                # Save the current zoom value
-                zoom = cv.getTrackbarPos("Zoom", "PhotoBooth")
-
-                # Delete the window and re-create the zoom trackbar
-                cv.destroyWindow("PhotoBooth")
-                cv.namedWindow("PhotoBooth")
-                cv.createTrackbar("Zoom", "PhotoBooth", 1, 100, do_nothing)
-                cv.setTrackbarPos("Zoom", "PhotoBooth", zoom)
-
-        elif key == ord("s"):
-            self.sharpening_image = not self.sharpening_image
 
         if self.taking_video:
             self.add_frame_to_video(frame)
@@ -313,16 +191,6 @@ class PhotoBooth:
         if self.flash_frames_remain > 0:
             frame[:] = 255  # Set frame to white
             self.flash_frames_remain -= 1
-
-        # Check if window was closed
-        try:
-            if cv.getWindowProperty("PhotoBooth", cv.WND_PROP_VISIBLE) < 1:
-                self.manual_cleanup()
-                return False
-        except cv.error:
-            # Window was destroyed
-            self.manual_cleanup()
-            return False
 
         # Display the resulting frame
         cv.imshow("PhotoBooth", frame)
