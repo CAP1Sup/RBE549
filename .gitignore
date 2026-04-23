@@ -212,3 +212,4 @@ __marimo__/
 # Week 11 video and model files
 week11_assignment/TrafficVideo.mp4
 week11_assignment/yolo26m.pt
+**/colmap
